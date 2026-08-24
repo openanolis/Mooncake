@@ -709,6 +709,10 @@ impl ClassicTeTransport {
     }
 }
 
+fn classic_te_metadata_recovery_requires_rebuild(config: &ClassicEngineConfig) -> bool {
+    !config.uses_p2p_handshake_metadata()
+}
+
 fn classic_te_local_server_name(config: &ClassicEngineConfig, segment_name: &str) -> String {
     if !config.uses_p2p_handshake_metadata() {
         return segment_name.to_string();
@@ -1063,7 +1067,11 @@ impl StoreTransport for ClassicTeTransport {
     }
 
     fn republish_local_metadata(&self) -> Result<()> {
-        self.rebuild_engine_for_metadata_recovery()
+        if classic_te_metadata_recovery_requires_rebuild(&self.config) {
+            self.rebuild_engine_for_metadata_recovery()
+        } else {
+            self.engine.read().republish_local_metadata()
+        }
     }
 
     fn local_segment_descriptor(&self) -> Result<Option<String>> {
@@ -2026,7 +2034,8 @@ mod tests {
     use parking_lot::Mutex;
 
     use super::{
-        classic_buffer_location, classic_te_local_server_name, classic_te_published_segment_name,
+        classic_buffer_location, classic_te_local_server_name,
+        classic_te_metadata_recovery_requires_rebuild, classic_te_published_segment_name,
         format_host_port, parse_rpc_server_address, registration_chunks, system_page_size,
         wait_for_batch_completion, wait_for_batch_completion_detailed, BatchWaitFailureKind,
         ClassicAllocationOwner, ClassicAllocationRecord, HttpStoreTransport,
@@ -2407,6 +2416,15 @@ mod tests {
             classic_te_published_segment_name(&redis_config, "logical-segment", "127.0.0.1:17111"),
             "logical-segment"
         );
+    }
+
+    #[test]
+    fn classic_te_metadata_recovery_only_rebuilds_redis_backed_engine() {
+        let p2p_config = ClassicEngineConfig::new("P2PHANDSHAKE", "127.0.0.1");
+        assert!(!classic_te_metadata_recovery_requires_rebuild(&p2p_config));
+
+        let redis_config = ClassicEngineConfig::new("redis://127.0.0.1:6379", "127.0.0.1");
+        assert!(classic_te_metadata_recovery_requires_rebuild(&redis_config));
     }
 
     #[test]

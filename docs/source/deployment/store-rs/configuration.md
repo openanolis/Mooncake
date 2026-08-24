@@ -62,6 +62,7 @@ Operational model:
 - etcd lease keys do not expire automatically; admin re-checks the stored `expires_at_ms` field when due work arrives
 - etcd segment keys do not use TTL, but they are stored under the owning client runtime namespace
 - lease publish and heartbeat refresh now also update a backend-native expiry work index under the same metadata keyspace: Redis uses one sorted set, etcd uses `by-runtime` + lexicographically ordered `by-time` keys
+- Classic TE with `P2PHANDSHAKE` keeps its running transfer engine and RPC endpoint when Store-RS metadata recovers after heartbeat failures; only Redis-backed Classic TE rebuilds its engine to restore transport metadata
 - the admin maintenance loop consumes due entries from that work index, re-checks lease liveness, and removes owner-scoped resource metadata only when the backend still has stale state to repair
 - same-epoch lease reclaim after an expired lease key is allowed when that epoch is still the historical HWM and no higher live epoch exists, so heartbeat repair does not fail with `StaleEpoch` after a TTL gap
 - tenant quota reconcile is intentionally opt-in per tenant because the current metadata model has no bounded global tenant-work index for the admin plane to consume safely
