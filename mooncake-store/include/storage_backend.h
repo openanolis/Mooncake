@@ -1769,6 +1769,16 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     tl::expected<void, ErrorCode> ReadOffsetValues(
         std::unordered_map<std::string, StorageValueSpan>& spans,
         bool require_exact_size);
+    // An existing record whose value bytes equal the slices about to be
+    // offloaded. seq is the in-memory fifo_seq, used to reject a record that
+    // was replaced while its bytes were being read.
+    struct ExistingValueMatch {
+        uint64_t offset = 0;
+        uint64_t seq = 0;
+    };
+    std::optional<ExistingValueMatch> ExistingValueMatches(
+        const std::shared_ptr<StorageFile>& data_file, const std::string& key,
+        const std::vector<Slice>& slices, uint32_t value_size);
 
     // One value to read: where its record is and where the bytes go.
     struct ReadPlan;

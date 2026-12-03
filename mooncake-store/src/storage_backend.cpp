@@ -6046,6 +6046,94 @@ OffsetAllocatorStorageBackend::NotifyAndCommitPreparedEviction(
 
 //-----------------------------------------------------------------------------
 
+std::optional<OffsetAllocatorStorageBackend::ExistingValueMatch>
+OffsetAllocatorStorageBackend::ExistingValueMatches(
+    const std::shared_ptr<StorageFile>& data_file, const std::string& key,
+    const std::vector<Slice>& slices, uint32_t value_size) {
+    uint64_t record_offset = 0;
+    uint64_t record_seq = 0;
+    AllocationPtr pin;
+    {
+        auto& shard = shards_[ShardForKey(key)];
+        SharedMutexLocker lock(&shard.mutex, /*shared_mode=*/shared_lock);
+        auto it = shard.map.find(key);
+        if (it == shard.map.end() || it->second.value_size != value_size) {
+            return std::nullopt;
+        }
+        record_offset = it->second.offset;
+        record_seq = it->second.fifo_seq;
+        pin = it->second.allocation;
+    }
+
+    const uint64_t value_pos =
+        record_offset +
+        RecordHeader::ValueOffsetInRecord(static_cast<uint32_t>(key.size()));
+    constexpr size_t kChunk = 64 * 1024;
+    std::vector<char> buf(std::min<size_t>(
+        value_size == 0 ? size_t{1} : static_cast<size_t>(value_size), kChunk));
+    size_t slice_index = 0;
+    size_t slice_offset = 0;
+    uint64_t remaining = value_size;
+    uint64_t pos = value_pos;
+    while (remaining > 0) {
+        const size_t n =
+            static_cast<size_t>(std::min<uint64_t>(remaining, buf.size()));
+        iovec iov = {buf.data(), n};
+        auto read_result = data_file->vector_read(&iov, 1, pos);
+        if (!read_result || read_result.value() != n) {
+            return std::nullopt;
+        }
+        size_t compared = 0;
+        while (compared < n) {
+            if (slice_index >= slices.size()) {
+                return std::nullopt;
+            }
+            const Slice& slice = slices[slice_index];
+            if (slice_offset == slice.size) {
+                ++slice_index;
+                slice_offset = 0;
+                continue;
+            }
+            const size_t avail = slice.size - slice_offset;
+            const size_t take = std::min(avail, n - compared);
+            if (take > 0 &&
+                (slice.ptr == nullptr ||
+                 std::memcmp(buf.data() + compared,
+                             static_cast<const char*>(slice.ptr) + slice_offset,
+                             take) != 0)) {
+                return std::nullopt;
+            }
+            compared += take;
+            slice_offset += take;
+            if (slice_offset == slice.size) {
+                ++slice_index;
+                slice_offset = 0;
+            }
+        }
+        pos += n;
+        remaining -= n;
+    }
+    while (slice_index < slices.size() && slices[slice_index].size == 0) {
+        ++slice_index;
+    }
+    if (slice_index != slices.size() || slice_offset != 0) {
+        return std::nullopt;
+    }
+
+    {
+        auto& shard = shards_[ShardForKey(key)];
+        SharedMutexLocker lock(&shard.mutex, /*shared_mode=*/shared_lock);
+        auto it = shard.map.find(key);
+        if (it == shard.map.end() || it->second.offset != record_offset ||
+            it->second.value_size != value_size ||
+            it->second.fifo_seq != record_seq) {
+            return std::nullopt;
+        }
+    }
+    (void)pin;
+    return ExistingValueMatch{record_offset, record_seq};
+}
+
 tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
     const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
     std::function<ErrorCode(const std::vector<std::string>& keys,
@@ -6215,6 +6303,32 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
             continue;
         }
         uint32_t value_size = static_cast<uint32_t>(total_value_size);
+
+        // Identical payload: the bytes are already durable at the current
+        // offset. Report that offset so the caller can complete the offload
+        // task, and do not allocate or write another record. A stream write
+        // has no local slices to compare and is rejected earlier when the
+        // key already exists.
+        if (writer == nullptr) {
+            if (auto existing =
+                    ExistingValueMatches(data_file, key, slices, value_size)) {
+                auto& shard = shards_[ShardForKey(key)];
+                SharedMutexLocker lock(&shard.mutex,
+                                       /*shared_mode=*/shared_lock);
+                auto it = shard.map.find(key);
+                if (it != shard.map.end() &&
+                    it->second.offset == existing->offset &&
+                    it->second.value_size == value_size &&
+                    it->second.fifo_seq == existing->seq) {
+                    keys.push_back(key);
+                    metadatas.push_back(StorageObjectMetadata{
+                        0, static_cast<int64_t>(existing->offset),
+                        static_cast<int64_t>(key.size()),
+                        static_cast<int64_t>(value_size), ""});
+                    continue;
+                }
+            }
+        }
 
         // Stamp every write with a fresh insert_seq_ value: recovery
         // rejects any record stamped at/after the checkpoint's insert_seq

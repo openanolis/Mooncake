@@ -1648,6 +1648,152 @@ TEST_F(StorageBackendTest, OffsetAllocatorStorageBackend_Overwrite) {
 
 //-----------------------------------------------------------------------------
 
+// Re-offloading the same bytes must not allocate a new record. A same-sized
+// payload that differs by one byte still must.
+TEST_F(StorageBackendTest,
+       OffsetAllocatorStorageBackend_UnchangedValueReusesRecord) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    config.storage_backend_type = StorageBackendType::kOffsetAllocator;
+    config.total_size_limit = 32 * 1024 * 1024;
+    config.total_keys_limit = 1000;
+    OffsetAllocatorStorageBackend storage_backend(config);
+    ASSERT_TRUE(storage_backend.Init());
+
+    const std::string key = "unchanged";
+    constexpr size_t kLeft = 40 * 1024;
+    constexpr size_t kRight = 40 * 1024;
+    const std::string left(kLeft, 'a');
+    std::string right(kRight, 'b');
+    auto hash_file = [](const std::string& path) {
+        std::ifstream in(path, std::ios::binary);
+        uint64_t hash = 1469598103934665603ull;
+        char buf[1 << 16];
+        while (in) {
+            in.read(buf, sizeof(buf));
+            const auto n = in.gcount();
+            for (std::streamsize i = 0; i < n; ++i) {
+                hash ^= static_cast<unsigned char>(buf[i]);
+                hash *= 1099511628211ull;
+            }
+        }
+        return hash;
+    };
+    const std::string data_file = data_path + "/kv_cache.data";
+
+    auto offload = [&](const std::string& key_name, const std::string& lhs,
+                       const std::string& rhs, int64_t* offset) {
+        auto left_buf = std::make_unique<char[]>(lhs.size());
+        auto right_buf = std::make_unique<char[]>(rhs.size());
+        std::memcpy(left_buf.get(), lhs.data(), lhs.size());
+        if (!rhs.empty()) {
+            std::memcpy(right_buf.get(), rhs.data(), rhs.size());
+        }
+        std::unordered_map<std::string, std::vector<Slice>> batch;
+        std::vector<Slice> slices;
+        slices.push_back(Slice{left_buf.get(), lhs.size()});
+        slices.push_back(Slice{right_buf.get(), 0});
+        slices.push_back(Slice{right_buf.get(), rhs.size()});
+        batch.emplace(key_name, std::move(slices));
+        std::vector<std::string> reported;
+        std::vector<int64_t> reported_offsets;
+        auto result = storage_backend.BatchOffload(
+            batch, [&](const std::vector<std::string>& keys,
+                       std::vector<StorageObjectMetadata>& metas) {
+                reported = keys;
+                for (const auto& meta : metas) {
+                    reported_offsets.push_back(meta.offset);
+                }
+                return ErrorCode::OK;
+            });
+        if (!result || reported.size() != 1 || reported[0] != key_name ||
+            reported_offsets.size() != 1) {
+            return false;
+        }
+        *offset = reported_offsets[0];
+        return true;
+    };
+
+    int64_t first_offset = -1;
+    ASSERT_TRUE(offload(key, left, right, &first_offset));
+    const uint64_t hash_after_write = hash_file(data_file);
+
+    int64_t second_offset = -1;
+    ASSERT_TRUE(offload(key, left, right, &second_offset));
+    EXPECT_EQ(second_offset, first_offset);
+    EXPECT_EQ(hash_file(data_file), hash_after_write);
+
+    right.back() = 'c';
+    int64_t changed_offset = -1;
+    ASSERT_TRUE(offload(key, left, right, &changed_offset));
+    EXPECT_NE(changed_offset, first_offset);
+    EXPECT_NE(hash_file(data_file), hash_after_write);
+
+    auto loaded = std::make_unique<char[]>(kLeft + kRight);
+    std::unordered_map<std::string, Slice> load_slices;
+    load_slices.emplace(key, Slice{loaded.get(), kLeft + kRight});
+    ASSERT_TRUE(storage_backend.BatchLoad(load_slices));
+    EXPECT_EQ(std::string(loaded.get(), kLeft), left);
+    EXPECT_EQ(std::string(loaded.get() + kLeft, kRight), right);
+
+    int64_t reused_offset = -1;
+    ASSERT_TRUE(offload(key, left, right, &reused_offset));
+    EXPECT_EQ(reused_offset, changed_offset);
+    const uint64_t hash_after_change = hash_file(data_file);
+
+    const std::string other = "other";
+    const std::string other_value(4096, 'd');
+    auto left_buf = std::make_unique<char[]>(left.size());
+    auto right_buf = std::make_unique<char[]>(right.size());
+    auto other_buf = std::make_unique<char[]>(other_value.size());
+    std::memcpy(left_buf.get(), left.data(), left.size());
+    std::memcpy(right_buf.get(), right.data(), right.size());
+    std::memcpy(other_buf.get(), other_value.data(), other_value.size());
+    std::unordered_map<std::string, std::vector<Slice>> mixed;
+    mixed.emplace(key,
+                  std::vector<Slice>{Slice{left_buf.get(), left.size()},
+                                     Slice{right_buf.get(), right.size()}});
+    mixed.emplace(
+        other, std::vector<Slice>{Slice{other_buf.get(), other_value.size()}});
+    std::unordered_map<std::string, int64_t> mixed_offsets;
+    auto mixed_result = storage_backend.BatchOffload(
+        mixed, [&](const std::vector<std::string>& keys,
+                   std::vector<StorageObjectMetadata>& metas) {
+            for (size_t i = 0; i < keys.size(); ++i) {
+                mixed_offsets.emplace(keys[i], metas[i].offset);
+            }
+            return ErrorCode::OK;
+        });
+    ASSERT_TRUE(mixed_result);
+    EXPECT_EQ(mixed_result.value(), 2);
+    EXPECT_EQ(mixed_offsets[key], changed_offset);
+    EXPECT_NE(mixed_offsets[other], changed_offset);
+    EXPECT_NE(hash_file(data_file), hash_after_change);
+
+    const uint64_t hash_after_mixed = hash_file(data_file);
+    mixed_offsets.clear();
+    auto repeat = storage_backend.BatchOffload(
+        mixed, [&](const std::vector<std::string>& keys,
+                   std::vector<StorageObjectMetadata>& metas) {
+            for (size_t i = 0; i < keys.size(); ++i) {
+                mixed_offsets.emplace(keys[i], metas[i].offset);
+            }
+            return ErrorCode::OK;
+        });
+    ASSERT_TRUE(repeat);
+    EXPECT_EQ(repeat.value(), 2);
+    EXPECT_EQ(mixed_offsets[key], changed_offset);
+    EXPECT_EQ(hash_file(data_file), hash_after_mixed);
+
+    auto other_loaded = std::make_unique<char[]>(other_value.size());
+    std::unordered_map<std::string, Slice> other_load;
+    other_load.emplace(other, Slice{other_loaded.get(), other_value.size()});
+    ASSERT_TRUE(storage_backend.BatchLoad(other_load));
+    EXPECT_EQ(std::string(other_loaded.get(), other_value.size()), other_value);
+}
+
+//-----------------------------------------------------------------------------
+
 TEST_F(StorageBackendTest, OffsetAllocatorStorageBackend_SizeMismatch) {
     FileStorageConfig config;
     config.storage_filepath = data_path;
