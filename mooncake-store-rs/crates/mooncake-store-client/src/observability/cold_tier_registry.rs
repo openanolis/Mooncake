@@ -41,6 +41,11 @@ pub(crate) const STAGING_POOL_EXHAUSTION_TOTAL: &str =
 pub(crate) const EXTENT_STORE_QUEUE_WAIT: &str = "mooncake_store_extent_store_queue_wait_seconds";
 pub(crate) const EXTENT_STORE_PIPELINE_DURATION: &str =
     "mooncake_store_extent_store_pipeline_duration_seconds";
+pub(crate) const EXTENT_STORE_WEAR_BYTES_TOTAL: &str =
+    "mooncake_store_extent_store_wear_bytes_total";
+pub(crate) const EXTENT_STORE_WEAR_OPS_TOTAL: &str = "mooncake_store_extent_store_wear_ops_total";
+pub(crate) const EXTENT_STORE_WEAR_SYNCS_TOTAL: &str =
+    "mooncake_store_extent_store_wear_syncs_total";
 
 // --- Batch Get Phase Profiling Metrics ---
 pub(crate) const BATCH_GET_PHASE_DURATION: &str = "mooncake_store_batch_get_phase_duration_seconds";

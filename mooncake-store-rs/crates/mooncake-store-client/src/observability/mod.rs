@@ -1410,6 +1410,44 @@ mod tests {
     }
 
     #[test]
+    fn extent_store_wear_counters_are_rendered() {
+        let _guard = metrics_test_lock().lock();
+        registry::reset_metrics();
+
+        registry::record_extent_store_wear_bytes("file", "payload", 1024);
+        registry::record_extent_store_wear_bytes("file", "record", 1536);
+        registry::record_extent_store_wear_bytes("file", "delete_journal", 64);
+        registry::record_extent_store_wear_ops("file", "put", 1);
+        registry::record_extent_store_wear_ops("file", "delete", 1);
+        registry::record_extent_store_wear_sync("file", "delete_journal", 1);
+        registry::record_extent_store_wear_bytes("nof", "tombstone", 512);
+        registry::record_extent_store_wear_sync("nof", "tombstone", 1);
+
+        let metrics = render_prometheus_metrics();
+        assert!(metrics.contains(
+            "mooncake_store_extent_store_wear_bytes_total{backend=\"file\",kind=\"payload\"} 1024"
+        ));
+        assert!(metrics.contains(
+            "mooncake_store_extent_store_wear_bytes_total{backend=\"file\",kind=\"record\"} 1536"
+        ));
+        assert!(metrics.contains(
+            "mooncake_store_extent_store_wear_bytes_total{backend=\"file\",kind=\"delete_journal\"} 64"
+        ));
+        assert!(metrics.contains(
+            "mooncake_store_extent_store_wear_ops_total{backend=\"file\",kind=\"delete\"} 1"
+        ));
+        assert!(metrics.contains(
+            "mooncake_store_extent_store_wear_syncs_total{backend=\"file\",kind=\"delete_journal\"} 1"
+        ));
+        assert!(metrics.contains(
+            "mooncake_store_extent_store_wear_bytes_total{backend=\"nof\",kind=\"tombstone\"} 512"
+        ));
+        assert!(metrics.contains(
+            "mooncake_store_extent_store_wear_syncs_total{backend=\"nof\",kind=\"tombstone\"} 1"
+        ));
+    }
+
+    #[test]
     fn eviction_guard_metrics_are_exported_before_any_candidate_is_seen() {
         let _guard = metrics_test_lock().lock();
         registry::reset_metrics();

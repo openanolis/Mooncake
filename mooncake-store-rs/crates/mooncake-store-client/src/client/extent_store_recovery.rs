@@ -948,6 +948,17 @@ fn persist_delete_journal_batch(
     file.sync_data().map_err(|error| {
         StoreError::Transport(format!("failed to sync extent store delete journal: {error}"))
     })?;
+    crate::observability::registry::record_extent_store_wear_bytes(
+        "file",
+        "delete_journal",
+        bytes.len() as u64,
+    );
+    crate::observability::registry::record_extent_store_wear_ops(
+        "file",
+        "delete",
+        batch.len() as u64,
+    );
+    crate::observability::registry::record_extent_store_wear_sync("file", "delete_journal", 1);
     Ok(())
 }
 
@@ -1096,6 +1107,16 @@ fn compact_delete_journal(root: &ExtentStorePath, inner: &ExtentStoreEngineInner
                             compacted.display()
                         ))
                     })?;
+                    crate::observability::registry::record_extent_store_wear_bytes(
+                        "file",
+                        "journal_compaction",
+                        retained.iter().map(|record| record.len() as u64).sum(),
+                    );
+                    crate::observability::registry::record_extent_store_wear_sync(
+                        "file",
+                        "journal_compaction",
+                        1,
+                    );
                     std::fs::rename(&compacted, &path).map_err(|error| {
                         StoreError::Transport(format!(
                             "failed to replace extent store delete journal {} with compacted file {}: {error}",

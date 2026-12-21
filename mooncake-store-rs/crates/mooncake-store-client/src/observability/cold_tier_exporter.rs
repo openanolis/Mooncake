@@ -17,7 +17,8 @@ use super::registry::{
     COLD_TIER_PENDING_OFFLOAD_TOTAL, COLD_TIER_RECLAIM_BY_KIND, COLD_TIER_RECLAIM_BY_POLICY_RANK,
     COLD_TIER_RECLAIM_BY_QOS_TIER, COLD_TIER_RECLAIM_DUE_TOTAL, COLD_TIER_RECLAIM_PENDING_TOTAL,
     COLD_TIER_SSD_READ_DURATION, COLD_TIER_SSD_WRITE_DURATION, EXTENT_STORE_IO_PRIORITY_WAIT,
-    EXTENT_STORE_PIPELINE_DURATION, EXTENT_STORE_QUEUE_WAIT, FACADE_PHASE_DURATION,
+    EXTENT_STORE_PIPELINE_DURATION, EXTENT_STORE_QUEUE_WAIT, EXTENT_STORE_WEAR_BYTES_TOTAL,
+    EXTENT_STORE_WEAR_OPS_TOTAL, EXTENT_STORE_WEAR_SYNCS_TOTAL, FACADE_PHASE_DURATION,
     IO_URING_OPS_TOTAL, IO_URING_PHASE_DURATION, RDMA_BYTES_TOTAL, RDMA_TRANSFER_DURATION,
     STAGING_POOL_EXHAUSTION_TOTAL, STAGING_POOL_WAIT,
 };
@@ -334,6 +335,51 @@ pub(crate) fn render_cold_tier_metrics(output: &mut String, snapshot: &MetricsSn
     );
     for sample in &snapshot.extent_store_pipeline_duration {
         render_cold_tier_io_histogram(output, EXTENT_STORE_PIPELINE_DURATION, sample);
+    }
+
+    // Extent store wear accounting: logical payload bytes, bytes actually
+    // submitted to the device, and delete/metadata writes by backend.
+    counter_family(
+        output,
+        EXTENT_STORE_WEAR_BYTES_TOTAL,
+        "Extent store bytes by backend and kind. payload is logical value bytes; record is bytes submitted for payload records; delete_journal, manifest, tombstone and compaction kinds are additional writes.",
+    );
+    for sample in &snapshot.extent_store_wear_bytes {
+        output.push_str(&format!(
+            "{}{{backend=\"{}\",kind=\"{}\"}} {}\n",
+            EXTENT_STORE_WEAR_BYTES_TOTAL,
+            escape(sample.key.backend),
+            escape(sample.key.kind),
+            sample.value
+        ));
+    }
+    counter_family(
+        output,
+        EXTENT_STORE_WEAR_OPS_TOTAL,
+        "Extent store write/delete operations by backend and kind.",
+    );
+    for sample in &snapshot.extent_store_wear_ops {
+        output.push_str(&format!(
+            "{}{{backend=\"{}\",kind=\"{}\"}} {}\n",
+            EXTENT_STORE_WEAR_OPS_TOTAL,
+            escape(sample.key.backend),
+            escape(sample.key.kind),
+            sample.value
+        ));
+    }
+    counter_family(
+        output,
+        EXTENT_STORE_WEAR_SYNCS_TOTAL,
+        "Extent store durable sync/flush operations by backend and kind.",
+    );
+    for sample in &snapshot.extent_store_wear_syncs {
+        output.push_str(&format!(
+            "{}{{backend=\"{}\",kind=\"{}\"}} {}\n",
+            EXTENT_STORE_WEAR_SYNCS_TOTAL,
+            escape(sample.key.backend),
+            escape(sample.key.kind),
+            sample.value
+        ));
     }
 
     // Batch get phase duration histogram

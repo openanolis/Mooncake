@@ -79,6 +79,7 @@ pub(crate) use super::cold_tier_registry::{
     COLD_TIER_RECLAIM_BY_POLICY_RANK, COLD_TIER_RECLAIM_BY_QOS_TIER, COLD_TIER_RECLAIM_DUE_TOTAL,
     COLD_TIER_RECLAIM_PENDING_TOTAL, COLD_TIER_SSD_READ_DURATION, COLD_TIER_SSD_WRITE_DURATION,
     EXTENT_STORE_IO_PRIORITY_WAIT, EXTENT_STORE_PIPELINE_DURATION, EXTENT_STORE_QUEUE_WAIT,
+    EXTENT_STORE_WEAR_BYTES_TOTAL, EXTENT_STORE_WEAR_OPS_TOTAL, EXTENT_STORE_WEAR_SYNCS_TOTAL,
     FACADE_PHASE_DURATION, IO_URING_OPS_TOTAL, IO_URING_PHASE_DURATION, RDMA_BYTES_TOTAL,
     RDMA_TRANSFER_DURATION, STAGING_POOL_EXHAUSTION_TOTAL, STAGING_POOL_WAIT,
 };
@@ -165,6 +166,9 @@ pub struct MetricsSnapshot {
     pub staging_pool_exhaustion: Vec<CounterSample<ResultKey>>,
     pub extent_store_queue_wait: Vec<HistogramSample<ResultKey>>,
     pub extent_store_pipeline_duration: Vec<HistogramSample<ResultKey>>,
+    pub extent_store_wear_bytes: Vec<CounterSample<WearKey>>,
+    pub extent_store_wear_ops: Vec<CounterSample<WearKey>>,
+    pub extent_store_wear_syncs: Vec<CounterSample<WearKey>>,
     // Batch get phase profiling metrics
     pub batch_get_phase_duration: Vec<HistogramSample<PhaseKey>>,
     pub batch_get_path_items: Vec<CounterSample<PhaseKey>>,
@@ -216,6 +220,12 @@ pub struct ResultKey {
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct PhaseKey {
     pub phase: &'static str,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct WearKey {
+    pub backend: &'static str,
+    pub kind: &'static str,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -613,6 +623,9 @@ struct MetricsRegistry {
     staging_pool_exhaustion: CounterFamily<ResultKey>,
     extent_store_queue_wait: HistogramFamily<ResultKey>,
     extent_store_pipeline_duration: HistogramFamily<ResultKey>,
+    extent_store_wear_bytes: CounterFamily<WearKey>,
+    extent_store_wear_ops: CounterFamily<WearKey>,
+    extent_store_wear_syncs: CounterFamily<WearKey>,
     // Batch get phase profiling metrics
     batch_get_phase_duration: HistogramFamily<PhaseKey>,
     batch_get_path_items: CounterFamily<PhaseKey>,
@@ -699,6 +712,9 @@ impl Default for MetricsRegistry {
             staging_pool_exhaustion: CounterFamily::default(),
             extent_store_queue_wait: HistogramFamily::with_buckets(COLD_TIER_IO_BUCKETS),
             extent_store_pipeline_duration: HistogramFamily::with_buckets(COLD_TIER_IO_BUCKETS),
+            extent_store_wear_bytes: CounterFamily::default(),
+            extent_store_wear_ops: CounterFamily::default(),
+            extent_store_wear_syncs: CounterFamily::default(),
             batch_get_phase_duration: HistogramFamily::with_buckets(COLD_TIER_IO_BUCKETS),
             batch_get_path_items: CounterFamily::default(),
             facade_phase_duration: HistogramFamily::with_buckets(COLD_TIER_IO_BUCKETS),
@@ -925,6 +941,9 @@ impl MetricsRegistry {
             staging_pool_exhaustion: self.staging_pool_exhaustion.snapshot(),
             extent_store_queue_wait: self.extent_store_queue_wait.snapshot(),
             extent_store_pipeline_duration: self.extent_store_pipeline_duration.snapshot(),
+            extent_store_wear_bytes: self.extent_store_wear_bytes.snapshot(),
+            extent_store_wear_ops: self.extent_store_wear_ops.snapshot(),
+            extent_store_wear_syncs: self.extent_store_wear_syncs.snapshot(),
             batch_get_phase_duration: self.batch_get_phase_duration.snapshot(),
             batch_get_path_items: self.batch_get_path_items.snapshot(),
             facade_phase_duration: self.facade_phase_duration.snapshot(),
@@ -1725,6 +1744,34 @@ pub(crate) fn record_extent_store_pipeline_duration(direction: &'static str, dur
         .lock()
         .extent_store_pipeline_duration
         .observe(key, duration.as_secs_f64());
+}
+
+pub(crate) fn record_extent_store_wear_bytes(
+    backend: &'static str,
+    kind: &'static str,
+    bytes: u64,
+) {
+    let key = WearKey { backend, kind };
+    global_metrics_registry()
+        .lock()
+        .extent_store_wear_bytes
+        .add(key, bytes);
+}
+
+pub(crate) fn record_extent_store_wear_ops(backend: &'static str, kind: &'static str, count: u64) {
+    let key = WearKey { backend, kind };
+    global_metrics_registry()
+        .lock()
+        .extent_store_wear_ops
+        .add(key, count);
+}
+
+pub(crate) fn record_extent_store_wear_sync(backend: &'static str, kind: &'static str, count: u64) {
+    let key = WearKey { backend, kind };
+    global_metrics_registry()
+        .lock()
+        .extent_store_wear_syncs
+        .add(key, count);
 }
 
 pub(crate) fn record_batch_get_phase_duration(phase: &'static str, duration: Duration) {

@@ -415,6 +415,12 @@ fn write_and_sync_manifest_batch(
             .iter()
             .map(|commit| commit.encoded.len() as u64)
             .sum::<u64>();
+    crate::observability::registry::record_extent_store_wear_bytes(
+        "file",
+        "manifest",
+        *valid_len - start,
+    );
+    crate::observability::registry::record_extent_store_wear_sync("file", "manifest", 1);
     Ok(())
 }
 
@@ -474,6 +480,7 @@ fn compact_manifest_log(
             "failed to sync truncated extent store manifest log: {error}"
         ))
     })?;
+    crate::observability::registry::record_extent_store_wear_sync("file", "manifest_compaction", 1);
     Ok(true)
 }
 
@@ -494,6 +501,7 @@ fn write_manifest_snapshot(
                 ))
             })?;
         use std::io::Write;
+        let mut written_bytes = 0u64;
         for record in records.iter().filter(|record| !record.deleted) {
             let encoded = encode_manifest_log_record(&record.manifest, false)?;
             file.write_all(&encoded).map_err(|error| {
@@ -501,12 +509,23 @@ fn write_manifest_snapshot(
                     "failed to write extent store manifest snapshot: {error}"
                 ))
             })?;
+            written_bytes += encoded.len() as u64;
         }
         file.sync_all().map_err(|error| {
             StoreError::Transport(format!(
                 "failed to sync extent store manifest snapshot: {error}"
             ))
         })?;
+        crate::observability::registry::record_extent_store_wear_bytes(
+            "file",
+            "manifest_compaction",
+            written_bytes,
+        );
+        crate::observability::registry::record_extent_store_wear_sync(
+            "file",
+            "manifest_compaction",
+            1,
+        );
     }
     std::fs::rename(&temp_path, snapshot_path).map_err(|error| {
         StoreError::Transport(format!(

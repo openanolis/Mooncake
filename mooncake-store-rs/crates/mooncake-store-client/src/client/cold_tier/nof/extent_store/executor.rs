@@ -211,7 +211,21 @@ impl ExtentStoreExecutor {
         record[EXTENT_STORE_HEADER_LEN..manifest_end].copy_from_slice(&manifest_bytes);
         let payload_offset = locator.value_offset as usize;
         record[payload_offset..payload_offset + request.value.len()].copy_from_slice(request.value);
-        self.device.write_all(locator.offset, &record)
+        let result = self.device.write_all(locator.offset, &record);
+        if result.is_ok() {
+            crate::observability::registry::record_extent_store_wear_bytes(
+                "nof",
+                "payload",
+                request.value.len() as u64,
+            );
+            crate::observability::registry::record_extent_store_wear_bytes(
+                "nof",
+                "record",
+                written_len as u64,
+            );
+            crate::observability::registry::record_extent_store_wear_ops("nof", "put", 1);
+        }
+        result
     }
 
     fn read_one(&self, request: &NofManagedReadRequest) -> Result<Option<Vec<u8>>> {
@@ -332,7 +346,14 @@ impl ExtentStoreExecutor {
                     let mut invalidated = 0usize;
                     for (index, locator) in &leaders {
                         match self.device.write_all(locator.offset, &tombstone) {
-                            Ok(()) => invalidated += 1,
+                            Ok(()) => {
+                                invalidated += 1;
+                                crate::observability::registry::record_extent_store_wear_bytes(
+                                    "nof",
+                                    "tombstone",
+                                    tombstone.len() as u64,
+                                );
+                            }
                             Err(error) => results[*index] = Err(error),
                         }
                     }
@@ -345,6 +366,17 @@ impl ExtentStoreExecutor {
                                     results[*index] = Err(StoreError::Transport(message.clone()));
                                 }
                             }
+                        } else {
+                            crate::observability::registry::record_extent_store_wear_sync(
+                                "nof",
+                                "tombstone",
+                                1,
+                            );
+                            crate::observability::registry::record_extent_store_wear_ops(
+                                "nof",
+                                "delete",
+                                invalidated as u64,
+                            );
                         }
                     }
                 }

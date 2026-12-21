@@ -1582,6 +1582,21 @@ impl ExtentStoreEngine {
         for ((index, write), write_result) in reserved_writes.into_iter().zip(write_results) {
             match write_result {
                 Ok(()) => {
+                    crate::observability::registry::record_extent_store_wear_bytes(
+                        "file",
+                        "payload",
+                        write.record.value_len,
+                    );
+                    crate::observability::registry::record_extent_store_wear_bytes(
+                        "file",
+                        "record",
+                        write.record.written_len() as u64,
+                    );
+                    crate::observability::registry::record_extent_store_wear_ops(
+                        "file",
+                        "put",
+                        write.record.entry_count as u64,
+                    );
                     for (result_index, locator) in write.result_locators {
                         results[result_index] = Ok(locator.encode());
                     }
