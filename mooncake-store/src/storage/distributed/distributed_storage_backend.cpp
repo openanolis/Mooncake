@@ -12,6 +12,7 @@
 #include <boost/functional/hash.hpp>
 
 #include "types.h"
+#include "storage_wear_metric.h"
 
 namespace mooncake {
 
@@ -561,6 +562,11 @@ tl::expected<int64_t, ErrorCode> DistributedStorageBackend::BatchOffload(
         success_metas.emplace_back(
             -1, 0, static_cast<int64_t>(requests[i].logical_key.size()),
             static_cast<int64_t>(request_sizes[i]), "");
+        RecordStorageWearBytes(object_storage_adapter_->GetName(), "payload",
+                               static_cast<int64_t>(request_sizes[i]));
+        RecordStorageWearBytes(object_storage_adapter_->GetName(), "record",
+                               static_cast<int64_t>(request_sizes[i]));
+        RecordStorageWearOps(object_storage_adapter_->GetName(), "put", 1);
     }
 
     if (complete_handler && !success_keys.empty()) {
@@ -867,6 +873,16 @@ DistributedStorageBackend::BatchWrite(
         for (size_t index = 0; index < object_results.size(); ++index) {
             results[request_indices[index]] = std::move(object_results[index]);
         }
+        for (size_t index = 0; index < requests.size(); ++index) {
+            if (!results[index]) continue;
+            const int64_t bytes =
+                static_cast<int64_t>(requests[index].descriptor.object_size);
+            RecordStorageWearBytes(object_storage_adapter_->GetName(),
+                                   "payload", bytes);
+            RecordStorageWearBytes(object_storage_adapter_->GetName(),
+                                   "record", bytes);
+            RecordStorageWearOps(object_storage_adapter_->GetName(), "put", 1);
+        }
         return results;
     }
 
@@ -939,11 +955,21 @@ DistributedStorageBackend::BatchWrite(
         }
     }
 
-    if (!batch_io) return results;
-    if (bucket_mode) {
-        ExecuteBucketBatchIo(ops, results, true);
-    } else {
-        ExecuteShardBatchIo(ops, results, true);
+    if (batch_io) {
+        if (bucket_mode) {
+            ExecuteBucketBatchIo(ops, results, true);
+        } else {
+            ExecuteShardBatchIo(ops, results, true);
+        }
+    }
+    const char* dfs_backend = bucket_mode ? "dfs_bucket" : "dfs_shard";
+    for (size_t i = 0; i < requests.size(); ++i) {
+        if (!results[i]) continue;
+        const int64_t bytes =
+            static_cast<int64_t>(requests[i].descriptor.object_size);
+        RecordStorageWearBytes(dfs_backend, "payload", bytes);
+        RecordStorageWearBytes(dfs_backend, "record", bytes);
+        RecordStorageWearOps(dfs_backend, "put", 1);
     }
     return results;
 }
@@ -1236,7 +1262,13 @@ ObjectStorageIoResults DistributedStorageBackend::BatchDeleteObjects(
     ReadInvalidation mutation(
         *this,
         std::vector<std::string>(logical_keys.begin(), logical_keys.end()));
-    return object_storage_adapter_->DeleteBatch(logical_keys);
+    auto results = object_storage_adapter_->DeleteBatch(logical_keys);
+    int64_t deleted = 0;
+    for (const auto& result : results) {
+        if (result) ++deleted;
+    }
+    RecordStorageWearOps(object_storage_adapter_->GetName(), "delete", deleted);
+    return results;
 }
 
 tl::expected<void, ErrorCode> DistributedStorageBackend::BatchLoad(

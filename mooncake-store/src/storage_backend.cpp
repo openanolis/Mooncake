@@ -38,6 +38,7 @@
 #include "crc32c.h"
 #include "environ.h"
 #include "environment_variables.h"
+#include "storage_wear_metric.h"
 
 #include <ylt/util/tl/expected.hpp>
 
@@ -191,8 +192,13 @@ tl::expected<void, ErrorCode> StorageBackend::Init(uint64_t quota_bytes = 0) {
         }
     }
     // Incomplete streams live outside the key fanout and are never recovered.
-    fs::remove_all(storage_root / ".streaming", ec);
+    const auto removed_stream_entries =
+        fs::remove_all(storage_root / ".streaming", ec);
     if (ec) return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+    if (removed_stream_entries > 0) {
+        RecordStorageWearOps("file", "unlink",
+                             static_cast<int64_t>(removed_stream_entries));
+    }
     if (!IsEvictionEnabled()) {
         initialized_.store(true, std::memory_order_release);
         return {};
@@ -473,7 +479,9 @@ StorageBackend::StoreObjectStream(
     auto result = WriteStreamFile(**created, iovs, 0, writer);
     if (!result || rename(temporary.c_str(), path.c_str()) != 0) {
         created->reset();
-        unlink(temporary.c_str());
+        if (unlink(temporary.c_str()) == 0) {
+            RecordStorageWearOps("file", "unlink", 1);
+        }
         ReleaseSpace(reserved);
         return tl::make_unexpected(result ? ErrorCode::FILE_WRITE_FAIL
                                           : result.error());
@@ -645,11 +653,14 @@ tl::expected<void, ErrorCode> StorageBackend::RemoveFile(
     // Eviction disabled, use simple delete (no queue tracking)
     if (!IsEvictionEnabled()) {
         std::error_code ec;
-        fs::remove(path, ec);
+        const bool removed = fs::remove(path, ec);
         if (ec && ec != std::errc::no_such_file_or_directory) {
             LOG(ERROR) << "Failed to delete file: " << path
                        << ", error: " << ec.message();
             return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+        }
+        if (removed) {
+            RecordStorageWearOps("file", "unlink", 1);
         }
         return {};
     }
@@ -673,7 +684,8 @@ tl::expected<void, ErrorCode> StorageBackend::RemoveFile(
         }
     }
 
-    if (fs::remove(path, ec)) {
+    const bool removed = fs::remove(path, ec);
+    if (removed) {
         LOG(INFO) << "Successfully removed file: " << path;
     } else {
         if (ec && ec != std::errc::no_such_file_or_directory) {
@@ -686,6 +698,9 @@ tl::expected<void, ErrorCode> StorageBackend::RemoveFile(
     RemoveFileFromWriteQueue(path);
 
     ReleaseSpace(file_size);
+    if (removed) {
+        RecordStorageWearOps("file", "unlink", 1);
+    }
     return {};
 }
 
@@ -1103,13 +1118,17 @@ tl::expected<void, ErrorCode> StorageBackend::DeleteEvictedFile(
 
     std::error_code ec;
 
-    if (fs::remove(record.path, ec) || !ec ||
+    const bool removed = fs::remove(record.path, ec);
+    if (removed || !ec ||
         ec == std::errc::no_such_file_or_directory) {
         {
             std::unique_lock<std::shared_mutex> queue_lock(file_queue_mutex_);
             pending_eviction_paths_.erase(record.path);
         }
         ReleaseSpace(record.size);
+        if (removed) {
+            RecordStorageWearOps("file", "unlink", 1);
+        }
         return {};
     }
 
@@ -1534,6 +1553,15 @@ tl::expected<int64_t, ErrorCode> StorageBackendAdaptor::BatchOffloadImpl(
                        << ", error: " << store_result.error()
                        << " - continuing with remaining keys";
             continue;  // Continue processing other keys
+        }
+        RecordStorageWearBytes("file", "payload",
+                               static_cast<int64_t>(value_size));
+        RecordStorageWearBytes(
+            "file", "record",
+            static_cast<int64_t>(kv_buf.size() + (writer ? value_size : 0)));
+        RecordStorageWearOps("file", "put", 1);
+        if (writer) {
+            RecordStorageWearSyncs("file", "data", 1);
         }
 
         {
@@ -2845,6 +2873,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::Init() {
                 if (!cleanup_ec && fs::remove(entry.path(), cleanup_ec)) {
                     orphaned_files_count++;
                     orphaned_space_freed += file_size;
+                    RecordStorageWearOps("bucket", "unlink", 1);
                     LOG(WARNING)
                         << "Removed orphaned bucket file (no metadata): "
                         << entry.path().string() << " (size: " << file_size
@@ -3575,6 +3604,12 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
     }
     auto file = std::move(open_file_result.value());
 
+    int64_t iov_bytes = 0;
+    for (const auto& iov : iovs) {
+        iov_bytes += static_cast<int64_t>(iov.iov_len);
+    }
+    int64_t submitted_bytes = 0;
+
     if (writer) {
         auto result = WriteStreamFile(
             *file, iovs, 0, *writer,
@@ -3583,6 +3618,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
             CleanupOrphanedBucket(bucket_id, disk_index);
             return tl::make_unexpected(result.error());
         }
+        submitted_bytes = iov_bytes;
     }
     // The UringFile branch below packs data_size bytes; it must not see the
     // padded iovecs of an aligned direct bucket.
@@ -3603,6 +3639,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
             }
             offset += static_cast<off_t>(write_result.value());
         }
+        submitted_bytes = static_cast<int64_t>(offset);
     }
 #ifdef USE_URING
     // Try to use write_aligned for O_DIRECT I/O if file is UringFile
@@ -3705,6 +3742,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
                        << ", got: " << write_result.value();
             return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
         }
+        submitted_bytes = static_cast<int64_t>(aligned_size);
     }
 #endif
     else {
@@ -3724,6 +3762,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
                        << ", got: " << write_result.value();
             return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
         }
+        submitted_bytes = static_cast<int64_t>(write_result.value());
     }
 
     // Flush bucket data to stable storage before writing metadata.
@@ -3745,6 +3784,18 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
         return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
     }
 
+    int64_t payload_bytes = 0;
+    for (const auto& entry : bucket_metadata->metadatas) {
+        payload_bytes += entry.data_size;
+    }
+    RecordStorageWearBytes("bucket", "payload", payload_bytes);
+    RecordStorageWearBytes("bucket", "record", submitted_bytes);
+    RecordStorageWearOps("bucket", "put",
+                         static_cast<int64_t>(bucket_metadata->keys.size()));
+    // WriteStreamFile already fdatasyncs the streamed data; the explicit
+    // datasync above is a second call on that path.
+    RecordStorageWearSyncs("bucket", "data", writer ? 2 : 1);
+
     // Invalidate cache for this file since content changed
     {
         MutexLocker cache_locker(&file_cache_mutex_);
@@ -3760,6 +3811,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
         // Clean up the bucket file to prevent orphans
         std::error_code ec;
         if (fs::remove(bucket_data_path, ec)) {
+            RecordStorageWearOps("bucket", "unlink", 1);
             LOG(WARNING) << "Cleaned up orphaned bucket file after metadata "
                             "write failure: "
                          << bucket_data_path;
@@ -3771,6 +3823,8 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
 
         return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
     }
+    RecordStorageWearBytes("bucket", "meta",
+                           static_cast<int64_t>(serialized_meta.size()));
     return {};
 }
 
@@ -3778,6 +3832,7 @@ void BucketStorageBackend::CleanupOrphanedBucket(int64_t bucket_id,
                                                  int disk_index) {
     namespace fs = std::filesystem;
     std::error_code ec;
+    int64_t unlinked = 0;
 
     auto data_path_res = GetBucketDataPath(bucket_id, disk_index);
     if (data_path_res) {
@@ -3790,6 +3845,7 @@ void BucketStorageBackend::CleanupOrphanedBucket(int64_t bucket_id,
             file_cache_.erase(data_path_res.value());
         }
         if (fs::remove(data_path_res.value(), ec)) {
+            ++unlinked;
             LOG(INFO) << "Cleaned up orphaned bucket data file: "
                       << data_path_res.value();
         } else if (ec && ec != std::errc::no_such_file_or_directory) {
@@ -3803,6 +3859,7 @@ void BucketStorageBackend::CleanupOrphanedBucket(int64_t bucket_id,
     if (meta_path_res) {
         ec.clear();
         if (fs::remove(meta_path_res.value(), ec)) {
+            ++unlinked;
             LOG(INFO) << "Cleaned up orphaned bucket metadata file: "
                       << meta_path_res.value();
         } else if (ec && ec != std::errc::no_such_file_or_directory) {
@@ -3811,6 +3868,7 @@ void BucketStorageBackend::CleanupOrphanedBucket(int64_t bucket_id,
                          << ", error: " << ec.message();
         }
     }
+    RecordStorageWearOps("bucket", "unlink", unlinked);
 }
 
 void BucketStorageBackend::RollbackCommittedBucket(
@@ -4638,6 +4696,8 @@ tl::expected<void, ErrorCode> BucketStorageBackend::FinalizeEviction(
 
     for (const auto& [bucket_id, bucket_meta] : pending.buckets) {
         bool bucket_cleanup_failed = false;
+        RecordStorageWearOps("bucket", "delete",
+                             static_cast<int64_t>(bucket_meta->keys.size()));
 
         // The master has already committed the replica removal. Attempt to
         // remove persisted metadata before waiting for readers. When this
@@ -4650,7 +4710,9 @@ tl::expected<void, ErrorCode> BucketStorageBackend::FinalizeEviction(
         const int bucket_disk = bucket_meta->disk_index;
         auto meta_path = GetBucketMetadataPath(bucket_id, bucket_disk);
         if (meta_path) {
-            fs::remove(meta_path.value(), ec);
+            if (fs::remove(meta_path.value(), ec)) {
+                RecordStorageWearOps("bucket", "unlink", 1);
+            }
             if (ec && ec != std::errc::no_such_file_or_directory) {
                 LOG(ERROR)
                     << "FinalizeEviction: failed to remove metadata file: "
@@ -4701,7 +4763,9 @@ tl::expected<void, ErrorCode> BucketStorageBackend::FinalizeEviction(
                 MutexLocker cache_locker(&file_cache_mutex_);
                 file_cache_.erase(data_path.value());
             }
-            fs::remove(data_path.value(), ec);
+            if (fs::remove(data_path.value(), ec)) {
+                RecordStorageWearOps("bucket", "unlink", 1);
+            }
             if (ec && ec != std::errc::no_such_file_or_directory) {
                 // File remains on disk as an orphan; disk space is not freed.
                 // WriteBucket may then fail with ENOSPC. Orphan will be cleaned
@@ -4860,10 +4924,13 @@ tl::expected<void, ErrorCode> BucketStorageBackend::DeleteBucket(
     // Step 3: Safe to delete files now - no readers are using them
     std::error_code ec;
     const int delete_disk = bucket_metadata->disk_index;
+    int64_t unlinked = 0;
 
     auto data_path_res = GetBucketDataPath(bucket_id, delete_disk);
     if (data_path_res) {
-        fs::remove(data_path_res.value(), ec);
+        if (fs::remove(data_path_res.value(), ec)) {
+            ++unlinked;
+        }
         if (ec && ec != std::errc::no_such_file_or_directory) {
             LOG(WARNING) << "DeleteBucket: failed to remove data file: "
                          << data_path_res.value()
@@ -4874,7 +4941,9 @@ tl::expected<void, ErrorCode> BucketStorageBackend::DeleteBucket(
     auto meta_path_res = GetBucketMetadataPath(bucket_id, delete_disk);
     if (meta_path_res) {
         ec.clear();
-        fs::remove(meta_path_res.value(), ec);
+        if (fs::remove(meta_path_res.value(), ec)) {
+            ++unlinked;
+        }
         if (ec && ec != std::errc::no_such_file_or_directory) {
             LOG(WARNING) << "DeleteBucket: failed to remove metadata file: "
                          << meta_path_res.value()
@@ -4885,6 +4954,9 @@ tl::expected<void, ErrorCode> BucketStorageBackend::DeleteBucket(
     InvalidatePhysicalUsage(delete_disk);
     LOG(INFO) << "DeleteBucket: successfully deleted bucket_id=" << bucket_id
               << ", keys_removed=" << keys_to_remove.size();
+    RecordStorageWearOps("bucket", "delete",
+                         static_cast<int64_t>(keys_to_remove.size()));
+    RecordStorageWearOps("bucket", "unlink", unlinked);
     return {};
 }
 
@@ -5320,6 +5392,7 @@ OffsetAllocatorStorageBackend::~OffsetAllocatorStorageBackend() {
                        << static_cast<int>(sync_res.error());
             return;
         }
+        RecordStorageWearSyncs("offset", "data", 1);
 
         auto save_res = SaveMetadata(all_evicted_this_batch_);
         if (!save_res) {
@@ -5496,8 +5569,11 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::Init() {
         data_file_.reset();
         {
             std::error_code ec;
-            fs::remove(GetMetaFilePath(), ec);
-            fs::remove(GetMetaFilePath() + ".tmp", ec);
+            int64_t unlinked = 0;
+            if (fs::remove(GetMetaFilePath(), ec)) ++unlinked;
+            ec.clear();
+            if (fs::remove(GetMetaFilePath() + ".tmp", ec)) ++unlinked;
+            RecordStorageWearOps("offset", "unlink", unlinked);
         }
 
         // Clear in-memory maps (V1: no persistence, start fresh)
@@ -5713,6 +5789,11 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::SaveMetadata(
         // 4. Atomic write via tmp + rename
         std::string meta_path = GetMetaFilePath();
         std::string tmp_path = meta_path + ".tmp";
+        const auto unlink_tmp = [&tmp_path]() {
+            if (unlink(tmp_path.c_str()) == 0) {
+                RecordStorageWearOps("offset", "unlink", 1);
+            }
+        };
 
         int fd = open(tmp_path.c_str(),
                       O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -5731,7 +5812,7 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::SaveMetadata(
                 LOG(ERROR) << "write failed on " << tmp_path << ": "
                            << (n < 0 ? strerror(errno) : "returned 0");
                 close(fd);
-                unlink(tmp_path.c_str());
+                unlink_tmp();
                 return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
             }
             ptr += n;
@@ -5739,7 +5820,7 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::SaveMetadata(
         }
         if (step == 2) {
             close(fd);
-            unlink(tmp_path.c_str());
+            unlink_tmp();
             return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
         }
 
@@ -5748,15 +5829,18 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::SaveMetadata(
         if (fsync(fd) != 0) {
             LOG(ERROR) << "fsync failed on " << tmp_path;
             close(fd);
-            unlink(tmp_path.c_str());
+            unlink_tmp();
             return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
         }
         close(fd);
+        RecordStorageWearBytes("offset", "meta",
+                               static_cast<int64_t>(buf.size()));
+        RecordStorageWearSyncs("offset", "meta", 1);
 
         if (rename(tmp_path.c_str(), meta_path.c_str()) != 0) {
             LOG(ERROR) << "rename " << tmp_path << " -> " << meta_path
                        << " failed: " << strerror(errno);
-            unlink(tmp_path.c_str());
+            unlink_tmp();
             return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
         }
         if (step == 3) return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
@@ -5774,6 +5858,7 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::SaveMetadata(
             LOG(ERROR) << "fsync parent dir failed: " << strerror(errno);
             return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
         }
+        RecordStorageWearSyncs("offset", "meta", 1);
 
         dirty_guard.disarm();
 
@@ -6225,12 +6310,16 @@ OffsetAllocatorStorageBackend::TryRecoverFromMetadata() {
         // Clean up stale tmp
         if (fs::exists(tmp_path, ec_tmp)) {
             if (!fs::exists(meta_path, ec_meta)) {
-                fs::remove(tmp_path, ec_tmp);
+                if (fs::remove(tmp_path, ec_tmp)) {
+                    RecordStorageWearOps("offset", "unlink", 1);
+                }
                 LOG(INFO) << "Orphaned .meta.tmp cleaned up";
                 fallback_guard.disarm();
                 return RecoveryResult::kNoMeta;
             }
-            fs::remove(tmp_path, ec_tmp);
+            if (fs::remove(tmp_path, ec_tmp)) {
+                RecordStorageWearOps("offset", "unlink", 1);
+            }
         }
 
         if (!fs::exists(meta_path, ec_meta)) {
@@ -6514,6 +6603,8 @@ OffsetAllocatorStorageBackend::NotifyAndCommitPreparedEviction(
         // locally, so the keys still need tombstones to stay dead across
         // a restart.
         RecordEvictionTombstones(pending);
+        RecordStorageWearOps("offset", "delete",
+                             static_cast<int64_t>(pending.objects.size()));
         pending.objects.clear();
         return {};
     }
@@ -6534,6 +6625,8 @@ OffsetAllocatorStorageBackend::NotifyAndCommitPreparedEviction(
     // The master accepted the removal: the eviction is now final, so
     // record the tombstones before dropping the handles.
     RecordEvictionTombstones(pending);
+    RecordStorageWearOps("offset", "delete",
+                         static_cast<int64_t>(evicted_keys.size()));
     // Dropping the final metadata references commits the eviction and makes
     // unpinned extents available to the allocator.
     pending.objects.clear();
@@ -6600,6 +6693,10 @@ OffsetAllocatorStorageBackend::RollbackStreamWrite(const std::string& key) {
             fdatasync(fd.get()) != 0) {
             return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
         }
+        RecordStorageWearBytes("offset", "tombstone",
+                               sizeof(invalid_key_len));
+        RecordStorageWearSyncs("offset", "tombstone", 1);
+        RecordStorageWearOps("offset", "delete", 1);
         total_size_.fetch_sub(it->second.total_size, std::memory_order_relaxed);
         total_keys_.fetch_sub(1, std::memory_order_relaxed);
         fifo_index_.erase(it->second.fifo_seq);
@@ -6898,12 +6995,20 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
                 if (written != sizeof(hdr_buf)) {
                     write_result =
                         tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+                } else {
+                    RecordStorageWearBytes("offset", "record",
+                                           sizeof(hdr_buf));
                 }
             }
         }
         if (write_result && writer) {
             auto sync = data_file->datasync();
-            if (!sync) write_result = tl::make_unexpected(sync.error());
+            if (!sync) {
+                write_result = tl::make_unexpected(sync.error());
+            } else {
+                // WriteStreamFile above already issued one fdatasync.
+                RecordStorageWearSyncs("offset", "data", 2);
+            }
         }
         if (!write_result) {
             if (writer) {
@@ -6920,6 +7025,11 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
                        << ", got: " << write_result.value();
             continue;
         }
+        RecordStorageWearBytes("offset", "payload",
+                               static_cast<int64_t>(value_size));
+        RecordStorageWearBytes("offset", "record",
+                               static_cast<int64_t>(record_size));
+        RecordStorageWearOps("offset", "put", 1);
 
         // ---- (F) Metadata update with FIFO index maintenance ----
         {
@@ -7031,6 +7141,7 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
             }
             // kRelaxed: skip this checkpoint, retry next interval
         } else {
+            RecordStorageWearSyncs("offset", "data", 1);
             auto save_res = SaveMetadata(all_evicted_this_batch_);
             if (!save_res) {
                 auto fails = metadata_consecutive_failures_.fetch_add(

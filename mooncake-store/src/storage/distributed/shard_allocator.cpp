@@ -14,6 +14,7 @@
 #include "config/distributed_storage_config.h"
 #include "storage/distributed/fs_adapter.h"
 #include "storage/distributed/posix_fs_adapter.h"
+#include "storage_wear_metric.h"
 #ifdef USE_3FS
 #include "storage/distributed/hf3fs_adapter.h"
 #endif
@@ -224,6 +225,7 @@ ShardAllocator::CreateShard(const std::string& path,
         created_files.push_back(path);
         auto prealloc = fs_adapter_->PreallocateFile(path, shard_capacity_);
         if (!prealloc) return tl::make_unexpected(prealloc.error());
+        RecordStorageWearOps("dfs_shard", "prealloc", 1);
     }
 
     auto shard = std::make_shared<ShardState>();
@@ -246,7 +248,9 @@ void ShardAllocator::CleanupCreatedFiles(
     const std::vector<std::string>& created_files) {
     for (const auto& path : created_files) {
         auto result = fs_adapter_->DeleteFile(path);
-        if (!result && result.error() != ErrorCode::FILE_NOT_FOUND) {
+        if (result) {
+            RecordStorageWearOps("dfs_shard", "unlink", 1);
+        } else if (result.error() != ErrorCode::FILE_NOT_FOUND) {
             LOG(WARNING) << "Failed to clean up unpublished DFS shard " << path
                          << ": " << result.error();
         }

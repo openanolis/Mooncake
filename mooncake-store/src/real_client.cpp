@@ -65,6 +65,7 @@
 #include "device/cuda_ipc_buffer.h"
 #include "shm_helper.h"
 #include "memory_location.h"
+#include "storage_wear_metric.h"
 #include "nof/nof_runtime.h"
 #include "version.h"
 #include "transport/nvlink_transport/nvlink_host_numa_allocation.h"
@@ -10643,6 +10644,16 @@ RealClient::cold_write_chunk(const ColdWriteChunk &chunk) {
             }
             session->cv.notify_all();
             return written;
+        }
+        if (session->request.ranged) {
+            // The anonymous spool is an extra SSD write before the final
+            // backend commit. The backend records its own native-format write
+            // when cold_write_finish copies the spool out.
+            RecordStorageWearBytes("spool", "payload",
+                                   static_cast<int64_t>(chunk.size));
+            RecordStorageWearBytes("spool", "record",
+                                   static_cast<int64_t>(chunk.size));
+            RecordStorageWearOps("spool", "chunk", 1);
         }
         if (session->request.ranged)
             session->RecordRange(chunk.offset, chunk.size);

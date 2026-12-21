@@ -24,6 +24,7 @@
 #include "nvme_kv/executor_util.h"
 #include "nvme_kv/key_codec.h"
 #include "nvme_kv/object_layout.h"
+#include "storage_wear_metric.h"
 
 namespace mooncake {
 
@@ -857,6 +858,15 @@ tl::expected<void, ErrorCode> NvmeKvObjectStore::PutBatch(
             if (!results[index] || !results[index]->stored) {
                 policy_->AbortWrite(*connector_, prepared[index]);
             }
+        }
+    }
+
+    for (size_t i = 0; i < plans.size(); ++i) {
+        if (results[i] && results[i]->stored && results[i]->inserted) {
+            RecordStorageWearBytes(
+                "nvme_kv", "payload",
+                static_cast<int64_t>(plans[i].payload_size));
+            RecordStorageWearOps("nvme_kv", "put", 1);
         }
     }
 

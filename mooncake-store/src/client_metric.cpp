@@ -6,6 +6,7 @@
 
 #include "common/byte_size.h"
 #include "config/store_cluster_identity_config.h"
+#include "storage_wear_metric.h"
 #include "version.h"
 
 namespace mooncake {
@@ -104,6 +105,7 @@ void ClientMetric::serialize(std::string& str) {
 #endif
     allocator_metric.Refresh();
     allocator_metric.serialize(str);
+    StorageWearMetric::instance().serialize(str);
     build_info.serialize(str);
     master_heartbeat_metric.serialize(str);
 }

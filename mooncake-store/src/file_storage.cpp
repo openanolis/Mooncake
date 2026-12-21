@@ -29,6 +29,7 @@
 #include "config/bucket_backend_config.h"
 #include "config/hugepage_config.h"
 #include "device/accelerator_registry.h"
+#include "storage_wear_metric.h"
 #ifdef USE_URING
 #include "file_interface.h"
 #endif
@@ -1876,11 +1877,13 @@ FileStorage::CreateColdWriteBuffer(uint64_t size) {
             close(fd);
             continue;
         }
+        RecordStorageWearOps("spool", "unlink", 1);
         const int error = posix_fallocate(fd, 0, size);
         if (error != 0) {
             close(fd);
             continue;
         }
+        RecordStorageWearOps("spool", "prealloc", 1);
         buffer->fd = fd;
         return buffer;
     }

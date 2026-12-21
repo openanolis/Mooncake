@@ -5,6 +5,7 @@ add_subdirectory(local_ssd)
 
 set(MOONCAKE_STORE_SHARED_SOURCES
     allocator_metric.cpp
+    storage_wear_metric.cpp
     types.cpp
     common/network.cpp
     thread_pool.cpp

@@ -13,6 +13,8 @@
 #include <openssl/sha.h>
 #include <ylt/struct_pack.hpp>
 
+#include "storage_wear_metric.h"
+
 namespace mooncake {
 namespace {
 
@@ -109,9 +111,11 @@ tl::expected<void, ErrorCode> ColdWriteJournal::Init() {
     if (initialized_) return {};
     std::error_code ec;
     std::filesystem::create_directories(directory_, ec);
-    if (ec || !SyncDirectory(storage_root_)) {
+    const bool dir_synced = SyncDirectory(storage_root_);
+    if (ec || !dir_synced) {
         return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
     }
+    RecordStorageWearSyncs("cold_journal", "meta", 1);
     if (lock_fd_ < 0) {
         lock_fd_ =
             open((directory_ + "/.lock").c_str(), O_CREAT | O_RDWR, 0600);
@@ -187,9 +191,10 @@ tl::expected<void, ErrorCode> ColdWriteJournal::Put(
         }
         if (*previous != bytes)
             return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
-        return SyncDirectory(directory_)
-                   ? tl::expected<void, ErrorCode>{}
-                   : tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+        if (!SyncDirectory(directory_))
+            return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+        RecordStorageWearSyncs("cold_journal", "meta", 1);
+        return {};
     }
     const auto temporary = path + ".tmp";
     FileDescriptor fd(
@@ -206,6 +211,10 @@ tl::expected<void, ErrorCode> ColdWriteJournal::Put(
         !SyncDirectory(directory_)) {
         return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
     }
+    RecordStorageWearBytes("cold_journal", "meta",
+                           static_cast<int64_t>(bytes.size()));
+    RecordStorageWearOps("cold_journal", "put", 1);
+    RecordStorageWearSyncs("cold_journal", "meta", 2);
     return {};
 }
 
@@ -219,10 +228,12 @@ tl::expected<void, ErrorCode> ColdWriteJournal::Remove(
     std::error_code ec;
     const bool exists = std::filesystem::exists(path, ec);
     if (ec) return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
-    if (!exists)
-        return SyncDirectory(directory_)
-                   ? tl::expected<void, ErrorCode>{}
-                   : tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+    if (!exists) {
+        if (!SyncDirectory(directory_))
+            return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+        RecordStorageWearSyncs("cold_journal", "meta", 1);
+        return {};
+    }
     auto bytes = ReadFile(path);
     if (!bytes) return tl::make_unexpected(bytes.error());
     auto record = Decode(*bytes);
@@ -233,6 +244,8 @@ tl::expected<void, ErrorCode> ColdWriteJournal::Remove(
         return tl::make_unexpected(ErrorCode::INVALID_WRITE);
     if (unlink(path.c_str()) != 0 || !SyncDirectory(directory_))
         return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+    RecordStorageWearOps("cold_journal", "unlink", 1);
+    RecordStorageWearSyncs("cold_journal", "meta", 1);
     return {};
 }
 

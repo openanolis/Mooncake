@@ -14,6 +14,7 @@
 
 #include "storage/distributed/kvcs/kvcs_capi_driver.h"
 #include "storage/distributed/kvcs/kvcs_efc_target.h"
+#include "storage_wear_metric.h"
 #include "thread_pool.h"
 
 namespace mooncake {
@@ -168,6 +169,11 @@ std::vector<tl::expected<void, ErrorCode>> KvcsObjectStorageAdapter::PutBatch(
     auto deleted = driver_->BatchDelete(encoded_keys);
     if (deleted.size() != puts.size())
         return Errors<void>(requests.size(), ErrorCode::INTERNAL_ERROR);
+    int64_t predeleted = 0;
+    for (const auto& result : deleted) {
+        if (result) ++predeleted;
+    }
+    RecordStorageWearOps(kKvcsLowLevelAdapterName, "delete", predeleted);
 
     std::vector<KvcsIoRequest> pending;
     std::vector<size_t> pending_indices;

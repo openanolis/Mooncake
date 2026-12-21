@@ -2,6 +2,7 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <string_view>
 #include <utility>
 
@@ -10,6 +11,7 @@
 #include "nvme_kv/connector_config.h"
 #include "nvme_kv/executor_util.h"
 #include "storage_backend.h"
+#include "storage_wear_metric.h"
 
 namespace mooncake {
 
@@ -17,6 +19,19 @@ namespace mooncake {
 std::unique_ptr<NvmeKvCommandExecutor> CreateNvmeKvStubExecutor(
     std::filesystem::path storage_path);
 #endif
+
+namespace {
+
+int64_t NvmeKvSubmittedBytes(std::string_view value) {
+    if (value.empty()) return 0;
+    if (value.size() > std::numeric_limits<uint32_t>::max()) {
+        return static_cast<int64_t>(value.size());
+    }
+    return static_cast<int64_t>(ResolveNvmeKvStoreSubmissionBytes(
+        static_cast<uint32_t>(value.size())));
+}
+
+}  // namespace
 
 NvmeKvConnector::NvmeKvConnector(const FileStorageConfig &config)
     : storage_path_(
@@ -104,7 +119,12 @@ tl::expected<void, ErrorCode> NvmeKvConnector::Store(const PhysicalKey &key,
     if (executor_ == nullptr) {
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
-    return executor_->Store(key, std::move(value));
+    const int64_t bytes = NvmeKvSubmittedBytes(value);
+    auto result = executor_->Store(key, std::move(value));
+    if (result) {
+        RecordStorageWearBytes("nvme_kv", "record", bytes);
+    }
+    return result;
 }
 
 void NvmeKvConnector::StoreBatch(
@@ -116,6 +136,12 @@ void NvmeKvConnector::StoreBatch(
         return;
     }
     executor_->StoreBatch(requests);
+    for (const auto &request : requests) {
+        if (request.result) {
+            RecordStorageWearBytes("nvme_kv", "record",
+                                   NvmeKvSubmittedBytes(request.value));
+        }
+    }
 }
 
 tl::expected<std::string, ErrorCode> NvmeKvConnector::Retrieve(
@@ -152,7 +178,11 @@ tl::expected<void, ErrorCode> NvmeKvConnector::Delete(const PhysicalKey &key) {
     if (executor_ == nullptr) {
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
-    return executor_->Delete(key);
+    auto result = executor_->Delete(key);
+    if (result) {
+        RecordStorageWearOps("nvme_kv", "delete", 1);
+    }
+    return result;
 }
 
 const NvmeKvConnector::Capabilities &NvmeKvConnector::GetCapabilities() const {

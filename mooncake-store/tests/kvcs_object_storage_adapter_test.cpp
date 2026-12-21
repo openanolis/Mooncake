@@ -3,6 +3,7 @@
 #include "storage/distributed/kvcs/kvcs_capi_driver.h"
 #include "storage/distributed/kvcs/kvcs_efc_target.h"
 #include "storage/distributed/distributed_storage_backend.h"
+#include "storage_wear_metric_test_utils.h"
 
 #include <algorithm>
 #include <array>
@@ -877,7 +878,13 @@ TEST(KvcsCapacityProviderTest, DeletesLogicalKeyWithSharedEncoding) {
     auto driver = std::make_unique<MemoryDriver>();
     auto* driver_ptr = driver.get();
     KvcsCapacityProvider provider(1, "target-mp", std::move(driver));
+    const int64_t delete_before = ReadStorageWearCounter(
+        "mooncake_store_wear_ops_total", "kvcs-lowlevel", "delete");
     EXPECT_TRUE(provider.DeleteObject("key"));
+    EXPECT_EQ(ReadStorageWearCounter("mooncake_store_wear_ops_total",
+                                     "kvcs-lowlevel", "delete") -
+                  delete_before,
+              1);
     auto invalid = provider.DeleteObject(std::string(300, 'x'));
     ASSERT_FALSE(invalid);
     EXPECT_EQ(invalid.error(), ErrorCode::INVALID_PARAMS);

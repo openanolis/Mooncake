@@ -66,6 +66,7 @@
 #include "shared_nvme_kv_backend.h"
 #include "storage/distributed/distributed_storage_backend.h"
 #include "piece_put_validation.h"
+#include "storage_wear_metric.h"
 
 namespace mooncake {
 
@@ -5445,6 +5446,12 @@ void Client::PutToLocalFile(const std::string& key,
             }
             return;
         }
+
+        RecordStorageWearBytes("file", "payload",
+                               static_cast<int64_t>(value.size()));
+        RecordStorageWearBytes("file", "record",
+                               static_cast<int64_t>(value.size()));
+        RecordStorageWearOps("file", "put", 1);
 
         // If storage succeeded, end the put operation
         auto end_result =

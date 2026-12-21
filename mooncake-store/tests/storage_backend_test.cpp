@@ -6496,8 +6496,8 @@ TEST_F(StorageBackendTest,
 
 TEST_F(StorageBackendTest,
        OffsetAllocatorStorageBackend_Persist_RelaxedDestructorCheckpoint) {
-    // kRelaxed with a long interval only checkpoints the first batch;
-    // the destructor's final checkpoint must cover the rest.
+    // kRelaxed with a long interval skips periodic checkpoints;
+    // the destructor's final checkpoint must cover the writes.
     auto config = MakeOffsetPersistConfig(data_path, 64 * 1024);
     OffsetAllocatorBackendConfig backend_cfg;
     backend_cfg.persist_mode = OffsetPersistMode::kRelaxed;
@@ -6509,17 +6509,17 @@ TEST_F(StorageBackendTest,
         OffsetAllocatorStorageBackend backend(config, backend_cfg);
         ASSERT_TRUE(backend.Init());
         std::vector<std::unique_ptr<char[]>> buffers;
-        // First batch: checkpoint fires (last_persist_time_us_ == 0).
+        // Init seeds last_persist_time_us_, so no periodic checkpoint fires.
         auto batch_a = MakeSingleKeyBatch("key_a", value_a, buffers);
         ASSERT_TRUE(
             backend.BatchOffload(batch_a, NoopCompleteHandler(), nullptr)
                 .has_value());
-        // Second batch: inside the interval, no checkpoint until shutdown.
+        // Still inside the interval; no checkpoint until shutdown.
         auto batch_b = MakeSingleKeyBatch("key_b", value_b, buffers);
         ASSERT_TRUE(
             backend.BatchOffload(batch_b, NoopCompleteHandler(), nullptr)
                 .has_value());
-    }  // destructor must checkpoint key_b
+    }  // destructor must checkpoint both writes
 
     OffsetAllocatorStorageBackend recovered(config, backend_cfg);
     ASSERT_TRUE(recovered.Init());

@@ -6,6 +6,8 @@
 #include "storage/distributed/kvcs/kvcs_capi_driver.h"
 #include "storage/distributed/kvcs/kvcs_driver.h"
 #include "storage/distributed/kvcs/kvcs_efc_target.h"
+#include "storage/distributed/kvcs/kvcs_object_storage_adapter.h"
+#include "storage_wear_metric.h"
 
 namespace mooncake {
 
@@ -55,7 +57,11 @@ tl::expected<void, ErrorCode> KvcsCapacityProvider::DeleteObject(
     auto deleted = driver_->BatchDelete(keys);
     if (deleted.size() != 1)
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
-    return std::move(deleted.front());
+    auto result = std::move(deleted.front());
+    if (result) {
+        RecordStorageWearOps(kKvcsLowLevelAdapterName, "delete", 1);
+    }
+    return result;
 }
 
 tl::expected<std::unique_ptr<KvcsCapacityProvider>, ErrorCode>

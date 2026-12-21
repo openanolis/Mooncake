@@ -9,6 +9,7 @@
 #include <glog/logging.h>
 
 #include "config/distributed_storage_config.h"
+#include "storage_wear_metric.h"
 #include "storage/distributed/posix_fs_adapter.h"
 #ifdef USE_3FS
 #include "storage/distributed/hf3fs_adapter.h"
@@ -168,12 +169,15 @@ ImmutableBucketAllocator::EnsureActiveBucketLocked(uint64_t required) {
     auto preallocated = fs_adapter_->PreallocateFile(path, bucket_capacity_);
     if (!preallocated) {
         auto cleaned = fs_adapter_->DeleteFile(path);
-        if (!cleaned && cleaned.error() != ErrorCode::FILE_NOT_FOUND) {
+        if (cleaned) {
+            RecordStorageWearOps("dfs_bucket", "unlink", 1);
+        } else if (cleaned.error() != ErrorCode::FILE_NOT_FOUND) {
             LOG(WARNING) << "Failed to clean up unpublished DFS bucket " << path
                          << ": " << cleaned.error();
         }
         return tl::make_unexpected(preallocated.error());
     }
+    RecordStorageWearOps("dfs_bucket", "prealloc", 1);
 
     auto bucket = std::make_shared<BucketState>();
     bucket->id = bucket_id;
@@ -551,6 +555,9 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::DeleteEvictedBucket(
             bucket.bucket_id_, std::chrono::system_clock::time_point{});
         return tl::make_unexpected(deleted.error());
     }
+    if (deleted) {
+        RecordStorageWearOps("dfs_bucket", "unlink", 1);
+    }
 
     std::lock_guard lock(mutex_);
     const auto current = buckets_.find(bucket.bucket_id_);
@@ -591,6 +598,9 @@ size_t ImmutableBucketAllocator::RetryFailedEvictions() {
     for (const auto& [id, bucket] : retries) {
         auto deleted = fs_adapter_->DeleteFile(BucketDataPath(id));
         if (!deleted && deleted.error() != ErrorCode::FILE_NOT_FOUND) continue;
+        if (deleted) {
+            RecordStorageWearOps("dfs_bucket", "unlink", 1);
+        }
         std::lock_guard lock(mutex_);
         const auto current = buckets_.find(id);
         if (current == buckets_.end() || current->second != bucket ||

@@ -12,6 +12,7 @@
 
 #include "common/byte_size.h"
 #include "segment/usage.h"
+#include "storage_wear_metric.h"
 #include "version.h"
 #include "weight_metadata_store.h"
 
@@ -2632,6 +2633,12 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(weight_oldest_operation_age_ms_);
     serialize_metric(weight_reconciliation_failures_);
     serialize_metric(build_info_);
+
+    {
+        std::string wear_str;
+        StorageWearMetric::instance().serialize(wear_str);
+        ss << wear_str;
+    }
 
     return ss.str();
 }
